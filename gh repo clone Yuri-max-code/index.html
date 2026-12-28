@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Раздельный сбор</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
+<style>
+  body { margin: 0; font-family: sans-serif; }
+  #panel { padding: 10px; }
+  #map { width: 100%; height: 60vh; }
+  button { padding: 6px 10px; margin-right: 5px; cursor: pointer; }
+  #photoPreview img { max-height: 120px; border: 1px solid #ccc; border-radius: 4px; }
+  #status { margin-top: 6px; font-size: 14px; color: #333; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h3>Куда выбросить?</h3>
+  <div style="margin-bottom:8px;">
+    <button id="geoBtn">📍 Где я</button>
+    <button id="photoBtn">📷 Сфоткать упаковку</button>
+    <button id="routeBtn">🚶 Построить маршрут</button>
+    <input type="file" id="photoInput" accept="image/*" capture="environment" style="display:none;">
+  </div>
+  <div id="photoPreview" style="margin-bottom:8px;"></div>
+  <div id="status">Загрузка ИИ-модели...</div>
+  <select id="wasteType">
+    <option value="tetrapak">Пакет молока (тетрапак)</option>
+    <option value="plastic">Пластик</option>
+    <option value="paper">Бумага</option>
+    <option value="glass">Стекло</option>
+    <option value="battery">Батарейки</option>
+    <option value="clothes">Одежда</option>
+  </select>
+  <input type="text" id="searchInput" placeholder="Поиск пункта..." style="margin-left:8px;">
+</div>
+<div id="map"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  const map = L.map('map').setView([59.850, 30.140], 14);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '' }).addTo(map);
+
+  const spots = [
+    { name: "Пункт 1", coords: [59.851850, 30.142187], accepts: ["tetrapak","plastic","paper","glass"], plastic: "ПЭТ-бутылки, плёнка" },
+    { name: "Пункт 2", coords: [59.852730, 30.138829], accepts: ["tetrapak","plastic","paper","glass"], plastic: "ПЭТ-бутылки, твёрдый пластик" },
+    { name: "Пункт 3", coords: [59.850599, 30.136619], accepts: ["tetrapak","plastic","paper","glass"], plastic: "ПЭТ-бутылки" },
+    { name: "Пункт 4", coords: [59.850215, 30.136611], accepts: ["plastic","glass"], plastic: "ПЭТ-бутылки, плёнка" },
+    { name: "Пункт 5", coords: [59.849528, 30.136580], accepts: ["paper","tetrapak"], plastic: null },
+    { name: "Пункт 6", coords: [59.850602, 30.141880], accepts: ["plastic","glass","battery"], plastic: "ПЭТ-бутылки, твёрдый пластик" },
+    { name: "Пункт 7", coords: [59.849380, 30.142821], accepts: ["paper","glass"], plastic: null },
+    { name: "Пункт 8", coords: [59.849277, 30.144447], accepts: ["plastic","tetrapak"], plastic: "ПЭТ-бутылки" },
+    { name: "Пункт 9", coords: [59.849278, 30.144753], accepts: ["battery","plastic"], plastic: "ПЭТ-бутылки" },
+    { name: "Пункт 10", coords: [59.848881, 30.143743], accepts: ["glass","paper"], plastic: null },
+    { name: "Пункт 11", coords: [59.848039, 30.151489], accepts: ["tetrapak","plastic","paper"], plastic: "ПЭТ-бутылки, плёнка" },
+    { name: "Пункт 12", coords: [59.852242, 30.149386], accepts: ["battery","glass","plastic"], plastic: "ПЭТ-бутылки, твёрдый пластик" },
+    { name: "Пункт приёма одежды", coords: [59.835888, 30.130977], accepts: ["clothes"], plastic: null }
+  ];
+
+  let markers = [], userMarker = null, routeLine = null, userCoords = null;
+  let watchId = null;
+
+  const names = { tetrapak:"тетрапак", plastic:"пластик", paper:"бумага", glass:"стекло", battery:"батарейки", clothes:"одежда" };
+
+  function drawMarkers(type) {
+    markers.forEach(m => map.removeLayer(m));
+    markers = [];
+    const filtered = type ? spots.filter(s => s.accepts.includes(type)) : spots;
+    filtered.forEach(s => {
+      const acceptsText = s.accepts.map(a => names[a] || a).join(", ");
+      const plasticText = (s.plastic && s.accepts.includes("plastic")) ? `<br>Пластик: ${s.plastic}` : "";
+      const m = L.marker(s.coords).addTo(map)
+        .bindPopup(`♻️ <b>${s.name}</b><br>Принимает: ${acceptsText}${plasticText}`);
+      markers.push(m);
+    });
+  }
+
+  document.getElementById('wasteType').addEventListener('change', e => {
+    drawMarkers(e.target.value);
+    clearRoute();
+  });
+
+  document.getElementById('searchInput').addEventListener('input', e => {
+    const q = e.target.value.toLowerCase();
+    const found = spots.find(s => s.name.toLowerCase().includes(q));
+    if (found) map.setView(found.coords, 15);
+  });
+
+  // ---------- Геолокация в реальном времени ----------
+  document.getElementById('geoBtn').addEventListener('click', () => {
+    if (!navigator.geolocation) { alert("Геолокация не поддерживается"); return; }
+    if (watchId !== null) { navigator.geolocation.clearWatch(watchId); }
+    watchId = navigator.geolocation.watchPosition(pos => {
+      userCoords = [pos.coords.latitude, pos.coords.longitude];
+      localStorage.setItem('userLat', userCoords[0]);
+      localStorage.setItem('userLng', userCoords[1]);
+      if (userMarker) map.removeLayer(userMarker);
+      userMarker = L.circleMarker(userCoords, { radius: 8, color: 'blue' }).addTo(map).bindPopup("Вы здесь (обновляется)");
+      map.setView(userCoords, 15);
+    }, err => alert("Ошибка геолокации: " + err.message), { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 });
+  });
+
+  const savedLat = localStorage.getItem('userLat');
+  const savedLng = localStorage.getItem('userLng');
+  if (savedLat && savedLng) {
+    userCoords = [parseFloat(savedLat), parseFloat(savedLng)];
+    map.setView(userCoords, 15);
+    userMarker = L.circleMarker(userCoords, { radius: 8, color: 'blue' }).addTo(map).bindPopup("Вы здесь");
+  }
+
+  function setStatus(text) { document.getElementById('status').textContent = text; }
+  function clearRoute() { if (routeLine) { map.removeLayer(routeLine); routeLine = null; } }
+
+  // ---------- ИИ (расширенный) ----------
+  let mobilenetModel = null;
+  async function loadModel() {
+    try {
+      setStatus("Загрузка ИИ-модели (первый раз ~2-5 МБ)...");
+      mobilenetModel = await mobilenet.load({ version: 2, alpha: 1.0 });
+      setStatus("ИИ-модель готова. Загрузите фото упаковки.");
+    } catch (e) {
+      console.error(e);
+      setStatus("Не удалось загрузить ИИ-модель. Проверьте интернет и обновите страницу.");
+    }
+  }
+
+  function mapMobileNetToWaste(predictions) {
+    const all = predictions.map(p => p.className.toLowerCase()).join(" ");
+
+    // Батарейки
+    if (all.includes('battery') || all.includes('batteries') || all.includes('duracell') || all.includes('energizer')) return 'battery';
+    // Одежда
+    if (all.includes('shirt') || all.includes('jersey') || all.includes('t-shirt') || all.includes('clothes') || all.includes('jacket') || all.includes('sweater') || all.includes('dress') || all.includes('jeans')) return 'clothes';
+    // Стекло (бутылки, банки, бокалы)
+    if (all.includes('wine bottle') || all.includes('glass') || all.includes('jar') || all.includes('goblet') || all.includes('flute') || all.includes('vase') || all.includes('champagne')) return 'glass';
+    // Пластик (бутылки, стаканчики, контейнеры)
+    if (all.includes('bottle') || all.includes('water bottle') || all.includes('plastic') || all.includes('jug') || all.includes('cup') || all.includes('container') || all.includes('tub') || all.includes('bucket')) return 'plastic';
+    // Тетрапак
+    if (all.includes('carton') || all.includes('milk') || all.includes('juice') || all.includes('pack')) return 'tetrapak';
+    // Бумага
+    if (all.includes('paper') || all.includes('cardboard') || all.includes('newspaper') || all.includes('book') || all.includes('box')) return 'paper';
+
+    return null;
+  }
+
+  document.getElementById('photoBtn').addEventListener('click', () => {
+    document.getElementById('photoInput').click();
+  });
+
+  document.getElementById('photoInput').addEventListener('change', async e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async ev => {
+      const dataUrl = ev.target.result;
+      document.getElementById('photoPreview').innerHTML = `<img src="${dataUrl}" alt="Фото упаковки">`;
+      if (!mobilenetModel) { setStatus("ИИ-модель ещё не загрузилась. Подождите или обновите страницу."); return; }
+      setStatus("ИИ анализирует фото...");
+      const img = new Image();
+      img.src = dataUrl;
+      img.onload = async () => {
+        try {
+          const predictions = await mobilenetModel.classify(img);
+          console.log("MobileNet predictions:", predictions);
+          const topLabel = predictions[0]?.className || "неизвестно";
+          const mapped = mapMobileNetToWaste(predictions);
+          if (mapped) {
+            document.getElementById('wasteType').value = mapped;
+            drawMarkers(mapped);
+            setStatus(`ИИ определил: ${topLabel} → тип «${names[mapped]}». Нажмите «Построить маршрут».`);
+          } else {
+            setStatus(`ИИ определил: ${topLabel}. Автоматически сопоставить не удалось — выберите вручную.`);
+          }
+        } catch (err) {
+          console.error(err);
+          setStatus("Ошибка распознавания: " + err.message);
+        }
+      };
+    };
+    reader.readAsDataURL(file);
+  });
+
+  // ---------- Маршрут: ближайший ПО ВРЕМЕНИ пешком ----------
+  document.getElementById('routeBtn').addEventListener('click', async () => {
+    if (!userCoords) { alert("Сначала нажмите «Где я», чтобы определить ваше местоположение."); return; }
+    const type = document.getElementById('wasteType').value;
+    const candidates = spots.filter(s => s.accepts.includes(type));
+    if (candidates.length === 0) { setStatus("Нет пунктов для этого типа отходов."); return; }
+
+    clearRoute();
+    setStatus("Ищем ближайший по времени пешком...");
+
+    try {
+      // 1. OSRM table: время от пользователя до всех кандидатов (профиль foot)
+      const coordsStr = [userCoords, ...candidates.map(s => s.coords)]
+        .map(c => `${c[1]},${c[0]}`).join(';');
+
+      const tableResp = await fetch(`https://router.project-osrm.org/table/v1/foot/${coordsStr}?sources=0&annotations=duration`);
+      const tableData = await tableResp.json();
+
+      if (!tableData.durations || !tableData.durations[0]) throw new Error("OSRM table не вернул данные");
+
+      // 2. Выбираем кандидата с минимальным временем (индексы 1..N)
+      const durations = tableData.durations[0];
+      let bestIdx = 1, bestTime = Infinity;
+      for (let i = 1; i < durations.length; i++) {
+        if (durations[i] != null && durations[i] < bestTime) {
+          bestTime = durations[i];
+          bestIdx = i;
+        }
+      }
+
+      const bestSpot = candidates[bestIdx - 1];
+
+      // 3. Строим пеший маршрут до выбранного пункта
+      const routeUrl = `https://router.project-osrm.org/route/v1/foot/${userCoords[1]},${userCoords[0]};${bestSpot.coords[1]},${bestSpot.coords[0]}?overview=full&geometries=geojson`;
+      const routeResp = await fetch(routeUrl);
+      const routeData = await routeResp.json();
+      if (!routeData.routes || routeData.routes.length === 0) throw new Error("Маршрут не найден");
+
+      const route = routeData.routes[0];
+      const coords = route.geometry.coordinates.map(c => [c[1], c[0]]);
+      routeLine = L.polyline(coords, { color: 'green', weight: 5 }).addTo(map);
+      map.fitBounds(routeLine.getBounds());
+
+      const mins = Math.round(route.duration / 60);
+      setStatus(`Ближайший по времени: «${bestSpot.name}» — ${Math.round(route.distance)} м, ~${mins} мин пешком.`);
+    } catch (err) {
+      console.error(err);
+      setStatus("Ошибка построения маршрута: " + err.message);
+    }
+  });
+
+  drawMarkers('tetrapak');
+  loadModel();
+</script>
+</body>
+</html>
